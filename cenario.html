@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="pt">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cenário imersivo</title>
+  <style>
+    body { margin: 0; overflow: hidden; background: #050608; color: #eef2f7; font: 13px system-ui, sans-serif; }
+    canvas { display: block; cursor: grab; touch-action: none; }
+    canvas:active { cursor: grabbing; }
+    #estado { position: fixed; left: 12px; top: 10px; opacity: .8; }
+    #barra { position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%); width: min(760px, 94vw);
+             display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding: 10px 12px;
+             border-radius: 12px; background: rgba(14,17,23,.8); }
+    #posicao { flex: 1 1 100%; }
+    #miniatura { position: fixed; left: 50%; top: 34px; transform: translateX(-50%); max-width: min(440px, 80vw);
+                 max-height: 26vh; border: 2px solid #4f7cff; border-radius: 10px; }
+    input { accent-color: #6ee7b7; }
+    button { background: #1b212c; color: inherit; border: 1px solid #333c4a; border-radius: 6px; padding: 5px 10px; cursor: pointer; }
+  </style>
+  <script type="importmap">
+    { "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js" } }
+  </script>
+</head>
+<body>
+  <div id="estado">A iniciar…</div>
+  <img id="miniatura" alt="" hidden>
+  <div id="barra">
+    <input id="posicao" type="range" min="0" max="1000" value="0" aria-label="Posição no percurso">
+    <button id="tocar">Pausa</button>
+    <button id="melhorar">Pausar melhoria</button>
+    <button id="vista">Ver pelos olhos</button>
+    <button id="inicio">Recomeçar</button>
+    <button id="tras">Olhar para trás</button>
+    <button id="frente">Olhar em frente</button>
+    <label>Lente <select id="lente">
+      <option value="0">Automática</option><option value="65">Normal (telefone)</option>
+      <option value="85">Grande angular (drone)</option><option value="105">Muito aberta (GoPro)</option>
+    </select></label>
+    <label>Sombras <input id="brilho" type="range" min="1" max="2.5" step="0.1" value="1.5"></label>
+    <label>Velocidade <input id="velocidade" type="range" min="0.25" max="4" step="0.25" value="1"></label>
+    <label>Agrupar pontos <input id="agrupar" type="range" min="0" max="0.16" step="0.01" value="0"></label>
+    <label>Pontos <input id="tamanho" type="range" min="0.002" max="0.05" step="0.001" value="0.01"></label>
+  </div>
+  <script type="module">
+    import * as THREE from "three";
+
+    const $ = (id) => document.getElementById(id);
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    renderer.setSize(innerWidth, innerHeight);
+    document.body.prepend(renderer.domElement);
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.02, 500);
+
+    // pontos redondos, com tamanho limitado para os mais próximos não taparem a vista
+    const material = new THREE.ShaderMaterial({
+      uniforms: { tamanho: { value: 0.01 }, escala: { value: 1 }, reducao: { value: 1 }, brilho: { value: 1.5 } },
+      vertexShader: `
+        attribute vec3 cor;
+        uniform float tamanho, escala, reducao, brilho;
+        varying vec3 vCor;
+        void main() {
+          vCor = pow(cor, vec3(1.0 / brilho));   // clareia as sombras
+          vec4 p = modelViewMatrix * vec4(position, 1.0);
+          gl_Position = projectionMatrix * p;
+          gl_PointSize = clamp(tamanho * reducao * escala / -p.z, 1.0, 20.0);
+        }`,
+      fragmentShader: `
+        varying vec3 vCor;
+        void main() {
+          if (length(gl_PointCoord - 0.5) > 0.5) discard;
+          gl_FragColor = vec4(vCor, 1.0);
+        }`,
+    });
+    const pontos = new THREE.Points(new THREE.BufferGeometry(), material);
+    pontos.frustumCulled = false;
+    scene.add(pontos);
+
+    // pirâmide da câmara e rasto do percurso (vista de fora)
+    const azul = new THREE.LineBasicMaterial({ color: 0x4f7cff, depthTest: false, transparent: true });
+    const cantos = [[-0.32, 0.2], [0.32, 0.2], [0.32, -0.2], [-0.32, -0.2]]
+      .map(([x, y]) => new THREE.Vector3(x, y, -0.4));
+    const o = new THREE.Vector3();
+    const piramide = new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(
+      cantos.flatMap((c, i) => [o, c, c, cantos[(i + 1) % 4]])), azul);
+    const rasto = new THREE.Line(new THREE.BufferGeometry(), azul);
+    rasto.frustumCulled = false;
+    piramide.renderOrder = rasto.renderOrder = 1;   // sempre visíveis por cima dos pontos
+    scene.add(piramide, rasto);
+    const olhos = { pos: new THREE.Vector3(), q: new THREE.Quaternion() };
+    const alvo = new THREE.Vector3();
+    let mapa = true, orbitaX = -0.5, orbitaY = 0.75, distancia = 5;
+
+    const ceu = new THREE.Points(new THREE.BufferGeometry(), material);
+    ceu.frustumCulled = false;
+    const materialCeu = material.clone();
+    ceu.material = materialCeu;
+    scene.add(ceu);
+
+    const ajustarEscala = () => {
+      material.uniforms.escala.value =
+        renderer.domElement.height / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)));
+    };
+    ajustarEscala();
+    // o céu usa pontos grandes o suficiente para parecer contínuo
+    materialCeu.uniforms.tamanho.value = 0.75;
+    materialCeu.uniforms.brilho.value = 1;
+
+    const nomes = { medido: "Profundidade medida", aproximado: "Aproximado (relevo estimado)" };
+    let versao = 0, video = 0, info = null, nos = [], total = 0;
+    let tempo = 0, aTocar = true;
+    let olharX = 0, olharY = 0;   // para onde viraste a cabeça
+
+    const buffer = async (nome) => {
+      const r = await fetch(nome);
+      if (!r.ok) throw new Error(nome);
+      return r.arrayBuffer();
+    };
+
+    function orientacao(no) {
+      const m = new THREE.Matrix4().lookAt(
+        new THREE.Vector3(), new THREE.Vector3(...no.f), new THREE.Vector3(...no.u));
+      return new THREE.Quaternion().setFromRotationMatrix(m);
+    }
+
+    // agrupar: fica um só ponto por cada cubo do tamanho escolhido
+    let agrupar = 0, guardados = null;
+    function reagrupar() {
+      const geo = pontos.geometry, pos = geo.getAttribute("position");
+      guardados = null;
+      geo.setIndex(null);
+      material.uniforms.tamanho.value = Number($("tamanho").value) + agrupar * 0.5;
+      if (!agrupar || !pos) return;
+      const vistos = new Set(), lista = [], a = pos.array;
+      for (let i = 0; i < pos.count; i++) {
+        const chave = `${Math.floor(a[3 * i] / agrupar)},${Math.floor(a[3 * i + 1] / agrupar)},${Math.floor(a[3 * i + 2] / agrupar)}`;
+        if (!vistos.has(chave)) { vistos.add(chave); lista.push(i); }
+      }
+      guardados = Uint32Array.from(lista);
+      geo.setIndex(new THREE.BufferAttribute(guardados, 1));
+    }
+
+    // quantos pontos desenhar quando já foram criados os primeiros n
+    function desenhar(n) {
+      if (guardados) {
+        let a = 0, b = guardados.length;
+        while (a < b) { const m = (a + b) >> 1; if (guardados[m] < n) a = m + 1; else b = m; }
+        n = a;
+      }
+      pontos.geometry.setDrawRange(0, n);
+    }
+
+    async function carregar() {
+      try {
+        const novo = await (await fetch("cena.json", { cache: "no-store" })).json();
+        if (novo.versao !== versao) {
+          const geo = new THREE.BufferGeometry();
+          if (novo.total) {
+            const [p, c] = await Promise.all([buffer(`p${novo.versao}.bin`), buffer(`c${novo.versao}.bin`)]);
+            geo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(p), 3));
+            geo.setAttribute("cor", new THREE.BufferAttribute(new Uint8Array(c), 3, true));
+          }
+          const abobada = new THREE.BufferGeometry();
+          if (novo.ceu) {
+            const [s, k] = await Promise.all([buffer(`s${novo.versao}.bin`), buffer(`k${novo.versao}.bin`)]);
+            abobada.setAttribute("position", new THREE.BufferAttribute(new Float32Array(s), 3));
+            abobada.setAttribute("cor", new THREE.BufferAttribute(new Uint8Array(k), 3, true));
+          }
+          ceu.geometry.dispose();
+          ceu.geometry = abobada;
+          pontos.geometry.dispose();
+          pontos.geometry = geo;
+          reagrupar();
+          if (novo.video !== video) {
+            tempo = 0; aTocar = true; video = novo.video;
+            emPausa = false; $("melhorar").textContent = "Pausar melhoria";
+          }
+          nos = novo.trajeto.map((n) => ({ ...n, pos: new THREE.Vector3(...n.p), q: orientacao(n) }));
+          rasto.geometry.dispose();
+          rasto.geometry = new THREE.BufferGeometry().setFromPoints(nos.map((n) => n.pos));
+          total = novo.total; versao = novo.versao; info = novo;
+        }
+      } catch {
+        return false;
+      }
+      return true;
+    }
+
+    // a aplicação avisa quando há novidades; carrega-se uma versão de cada vez
+    let aCarregar = false, haMais = false;
+    async function novidade() {
+      if (aCarregar) { haMais = true; return; }
+      aCarregar = true;
+      do {
+        haMais = false;
+        if (!(await carregar())) setTimeout(novidade, 1000);
+      } while (haMais);
+      aCarregar = false;
+    }
+    new EventSource("eventos").onmessage = novidade;
+
+    // coloca a câmara do vídeo no instante pedido e escolhe de onde a vemos
+    function colocar(t) {
+      piramide.visible = rasto.visible = mapa && nos.length > 0;
+      if (!nos.length) { pontos.geometry.setDrawRange(0, 0); $("miniatura").hidden = true; return; }
+      let i = 0;
+      while (i < nos.length - 2 && nos[i + 1].t <= t) i++;
+      const a = nos[i], b = nos[Math.min(i + 1, nos.length - 1)];
+      const f = b.t > a.t ? THREE.MathUtils.clamp((t - a.t) / (b.t - a.t), 0, 1) : 0;
+      olhos.pos.lerpVectors(a.pos, b.pos, f);
+      olhos.q.slerpQuaternions(a.q, b.q, f);
+      material.uniforms.reducao.value = mapa ? 0.6 : 1;
+
+      ceu.visible = !mapa;               // no mapa o céu só tapava a vista
+      ceu.position.copy(olhos.pos);   // o céu está "no infinito": acompanha a câmara
+      materialCeu.uniforms.escala.value = material.uniforms.escala.value;
+
+      const img = b.img || a.img;
+      if (img && $("miniatura").getAttribute("src") !== img) $("miniatura").src = img;
+      $("miniatura").hidden = !img;
+
+      // mostra o que já passou e também o que está a surgir à frente
+      const c = nos[Math.min(i + 2, nos.length - 1)];
+      const d = nos[Math.min(i + 3, nos.length - 1)];
+      desenhar(Math.min(total, Math.round(c.n + (d.n - c.n) * f)));
+
+      if (!mapa) {
+        camera.position.copy(olhos.pos);
+        camera.quaternion.copy(olhos.q).multiply(
+          new THREE.Quaternion().setFromEuler(new THREE.Euler(olharY, olharX, 0, "YXZ")));
+        return;
+      }
+      piramide.position.copy(olhos.pos);
+      piramide.quaternion.copy(olhos.q);
+      rasto.geometry.setDrawRange(0, i + 2);
+      alvo.lerp(olhos.pos, 0.08);   // a vista de fora segue a câmara com suavidade
+      camera.position.set(
+        Math.sin(orbitaX) * Math.cos(orbitaY), Math.sin(orbitaY), Math.cos(orbitaX) * Math.cos(orbitaY))
+        .multiplyScalar(distancia).add(alvo);
+      camera.lookAt(alvo);
+    }
+
+    // arrastar = virar a cabeça (volta completa)
+    let arrasto = null;
+    renderer.domElement.addEventListener("pointerdown", (e) => {
+      arrasto = [e.clientX, e.clientY];
+      renderer.domElement.setPointerCapture(e.pointerId);
+    });
+    renderer.domElement.addEventListener("pointerup", () => { arrasto = null; });
+    renderer.domElement.addEventListener("pointermove", (e) => {
+      if (!arrasto) return;
+      const dx = (e.clientX - arrasto[0]) * 0.004, dy = (e.clientY - arrasto[1]) * 0.004;
+      if (mapa) {
+        orbitaX -= dx;
+        orbitaY = THREE.MathUtils.clamp(orbitaY + dy, -1.45, 1.45);
+      } else {
+        olharX += dx;
+        olharY = THREE.MathUtils.clamp(olharY + dy, -1.45, 1.45);
+      }
+      arrasto = [e.clientX, e.clientY];
+    });
+
+    const fim = () => (nos.length ? nos[nos.length - 1].t : 0);
+    // roda do rato = andar para a frente ou para trás
+    renderer.domElement.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      if (mapa) { distancia = THREE.MathUtils.clamp(distancia * Math.exp(e.deltaY * 0.001), 0.8, 60); return; }
+      aTocar = false;
+      tempo = THREE.MathUtils.clamp(tempo - e.deltaY * 0.003, 0, fim());
+    }, { passive: false });
+
+    $("posicao").oninput = (e) => { aTocar = false; tempo = (e.target.value / 1000) * fim(); };
+    $("tocar").onclick = () => {
+      if (!aTocar && tempo >= fim()) tempo = 0;
+      aTocar = !aTocar;
+    };
+    $("inicio").onclick = () => { tempo = 0; aTocar = true; };
+    const verOlhos = (sim) => {
+      mapa = !sim;
+      $("vista").textContent = mapa ? "Ver pelos olhos" : "Ver mapa";
+    };
+    $("vista").onclick = () => verOlhos(mapa);
+    let emPausa = false;
+    $("melhorar").onclick = () => {
+      emPausa = !emPausa;
+      fetch(`pausa?v=${emPausa ? 1 : 0}`);
+      $("melhorar").textContent = emPausa ? "Continuar melhoria" : "Pausar melhoria";
+    };
+    $("tras").onclick = () => { verOlhos(true); olharX = Math.PI; olharY = 0; };
+    $("frente").onclick = () => { verOlhos(true); olharX = 0; olharY = 0; };
+    $("lente").onchange = (e) => fetch(`lente?fov=${e.target.value}`);   // reconstrói
+    $("brilho").oninput = (e) => { material.uniforms.brilho.value = Number(e.target.value); };
+    $("tamanho").oninput = () => { material.uniforms.tamanho.value = Number($("tamanho").value) + agrupar * 0.5; };
+    $("agrupar").onchange = (e) => { agrupar = Number(e.target.value); reagrupar(); };
+    addEventListener("keydown", (e) => {
+      if (e.code === "Space") { e.preventDefault(); $("tocar").click(); }
+    });
+    addEventListener("resize", () => {
+      camera.aspect = innerWidth / innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(innerWidth, innerHeight);
+      ajustarEscala();
+    });
+
+    const relogio = new THREE.Clock();
+    renderer.setAnimationLoop(() => {
+      const dt = Math.min(relogio.getDelta(), 0.1);
+      // enquanto o cenário é criado, os olhos esperam pela frente da construção
+      if (aTocar) tempo = Math.min(fim(), tempo + dt * Number($("velocidade").value));
+      colocar(tempo);
+      $("tocar").textContent = aTocar ? "Pausa" : "Andar";
+      if (fim()) $("posicao").value = (tempo / fim()) * 1000;
+      if (info) $("estado").textContent = [info.estado, nomes[info.modo]].filter(Boolean).join(" · ");
+      renderer.render(scene, camera);
+    });
+  </script>
+</body>
+</html>
